@@ -60,43 +60,42 @@ func TestTakeInflows(t *testing.T) {
 
 func TestOutFlow(t *testing.T) {
 	var st outflow
-	var conn outflow
+	var conn connOutflow
+	st.conn = &conn
 	st.add(3)
 	conn.add(2)
 
-	if got, want := st.available(), int32(3); got != want {
-		t.Errorf("available = %d; want %d", got, want)
-	}
-	st.setConnFlow(&conn)
-	if got, want := st.available(), int32(2); got != want {
-		t.Errorf("after parent setup, available = %d; want %d", got, want)
+	if got, ok := st.available(); !ok || got != 2 {
+		t.Errorf("available = %d, %v; want 2, true", got, ok)
 	}
 
 	st.take(2)
-	if got, want := conn.available(), int32(0); got != want {
+	if got, want := conn.n, int32(0); got != want {
 		t.Errorf("after taking 2, conn = %d; want %d", got, want)
 	}
-	if got, want := st.available(), int32(0); got != want {
-		t.Errorf("after taking 2, stream = %d; want %d", got, want)
+	if got, ok := st.available(); !ok || got != 0 {
+		t.Errorf("after taking 2, stream = %d, %v; want 0, true", got, ok)
 	}
 }
 
 func TestOutFlowAdd(t *testing.T) {
 	var f outflow
+	f.conn = &connOutflow{}
+	f.conn.add(1<<31 - 1)
 	if !f.add(1) {
 		t.Fatal("failed to add 1")
 	}
 	if !f.add(-1) {
 		t.Fatal("failed to add -1")
 	}
-	if got, want := f.available(), int32(0); got != want {
-		t.Fatalf("size = %d; want %d", got, want)
+	if got, ok := f.available(); !ok || got != 0 {
+		t.Fatalf("size = %d, %v; want 0, true", got, ok)
 	}
 	if !f.add(1<<31 - 1) {
 		t.Fatal("failed to add 2^31-1")
 	}
-	if got, want := f.available(), int32(1<<31-1); got != want {
-		t.Fatalf("size = %d; want %d", got, want)
+	if got, ok := f.available(); !ok || got != 1<<31-1 {
+		t.Fatalf("size = %d, %v; want %d, true", got, ok, 1<<31-1)
 	}
 	if f.add(1) {
 		t.Fatal("adding 1 to max shouldn't be allowed")
@@ -105,6 +104,8 @@ func TestOutFlowAdd(t *testing.T) {
 
 func TestOutFlowAddOverflow(t *testing.T) {
 	var f outflow
+	f.conn = &connOutflow{}
+	f.conn.add(1<<31 - 1)
 	if !f.add(0) {
 		t.Fatal("failed to add 0")
 	}
@@ -126,14 +127,74 @@ func TestOutFlowAddOverflow(t *testing.T) {
 	if !f.add(-3) {
 		t.Fatal("failed to add -3")
 	}
-	if got, want := f.available(), int32(-2); got != want {
-		t.Fatalf("size = %d; want %d", got, want)
+	if got, ok := f.available(); !ok || got != -2 {
+		t.Fatalf("size = %d, %v; want -2, true", got, ok)
 	}
 	if !f.add(1<<31 - 1) {
 		t.Fatal("failed to add 2^31-1")
 	}
-	if got, want := f.available(), int32(1+-3+(1<<31-1)); got != want {
-		t.Fatalf("size = %d; want %d", got, want)
+	if got, ok := f.available(); !ok || got != 1+-3+(1<<31-1) {
+		t.Fatalf("size = %d, %v; want %d, true", got, ok, 1+-3+(1<<31-1))
 	}
 
+}
+
+// Changing SETTINGS_INITIAL_WINDOW_SIZE adjusts the flow control window of
+// every stream on the connection without walking (or modifying) the streams.
+// A stream pushed over the limit by the change is detected lazily, as a
+// connection-level flow control error.
+func TestOutFlowChangeInitialWindowSize(t *testing.T) {
+	var conn connOutflow
+	conn.init()
+	conn.add(maxFlowWindow - initialWindowSize) // conn-level flow is large
+	streams := make([]outflow, 3)
+	for i := range streams {
+		streams[i].conn = &conn
+	}
+	const windowIncrease = 1000
+	if !streams[1].add(windowIncrease) {
+		t.Fatalf("failed to add %d", windowIncrease)
+	}
+
+	if !conn.changeInitialWindowSize(maxFlowWindow - windowIncrease) {
+		t.Fatalf("changeInitialWindowSize(%d) = false, want true", maxFlowWindow-windowIncrease)
+	}
+	for i, want := range []int32{0, windowIncrease, 0} {
+		if got := streams[i].delta; got != want {
+			t.Errorf("after SETTINGS change, stream %d delta = %d; want %d (unmodified)", i, got, want)
+		}
+	}
+	for i, want := range []int32{maxFlowWindow - windowIncrease, maxFlowWindow, maxFlowWindow - windowIncrease} {
+		if got, ok := streams[i].available(); !ok || got != want {
+			t.Errorf("after SETTINGS change, stream %d available = %d, %v; want %d, true", i, got, ok, want)
+		}
+	}
+
+	// One more byte puts stream 1 over the limit.
+	if !conn.changeInitialWindowSize(maxFlowWindow - windowIncrease + 1) {
+		t.Fatalf("changeInitialWindowSize(%d) = false, want true", maxFlowWindow-windowIncrease+1)
+	}
+	if got, ok := streams[0].available(); !ok || got != maxFlowWindow-windowIncrease+1 {
+		t.Errorf("stream 0 available = %d, %v; want %d, true", got, ok, maxFlowWindow-windowIncrease+1)
+	}
+	if got, ok := streams[1].available(); ok || got != 0 {
+		t.Errorf("stream 1 available = %d, %v; want 0, false", got, ok)
+	}
+	if !conn.flowErr {
+		t.Errorf("conn.flowErr = false after stream window exceeded limit; want true")
+	}
+	// Once a flow control error is observed, all sending is blocked.
+	if got, ok := streams[0].available(); ok || got != 0 {
+		t.Errorf("after flow control error, stream 0 available = %d, %v; want 0, false", got, ok)
+	}
+
+	// An initial window size beyond the limit is rejected outright.
+	var conn2 connOutflow
+	conn2.init()
+	if conn2.changeInitialWindowSize(maxFlowWindow + 1) {
+		t.Errorf("changeInitialWindowSize(%d) = true, want false", int64(maxFlowWindow)+1)
+	}
+	if !conn2.flowErr {
+		t.Errorf("conn.flowErr = false after invalid initial window size; want true")
+	}
 }
